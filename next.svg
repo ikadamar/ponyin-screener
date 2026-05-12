@@ -1,0 +1,154 @@
+import { NextRequest, NextResponse } from 'next/server';
+
+export const runtime = 'edge';
+export const revalidate = 30; // cache 30 seconds
+
+interface DexPair {
+  chainId: string;
+  dexId: string;
+  url: string;
+  pairAddress: string;
+  baseToken: { address: string; name: string; symbol: string };
+  quoteToken: { symbol: string };
+  priceNative: string;
+  priceUsd: string;
+  txns: { m5: { buys: number; sells: number }; h1: { buys: number; sells: number }; h6: { buys: number; sells: number }; h24: { buys: number; sells: number } };
+  volume: { m5: number; h1: number; h6: number; h24: number };
+  priceChange: { m5: number; h1: number; h6: number; h24: number };
+  liquidity: { usd: number; base: number; quote: number };
+  fdv: number;
+  marketCap: number;
+  pairCreatedAt: number;
+  info?: { imageUrl?: string; websites?: {url: string}[]; socials?: {type: string; url: string}[] };
+  boosts?: { active: number };
+}
+
+function getMcapTier(mcap: number): string {
+  if (!mcap || mcap === 0) return 'unknown';
+  if (mcap < 100_000) return 'nano';
+  if (mcap < 1_000_000) return 'micro';
+  if (mcap < 10_000_000) return 'small';
+  if (mcap < 100_000_000) return 'mid';
+  return 'large';
+}
+
+function detectBundle(pair: DexPair): boolean {
+  // Heuristic: very high buy/sell ratio in 5m with low liquidity = potential bundle
+  const buys5m = pair.txns?.m5?.buys ?? 0;
+  const sells5m = pair.txns?.m5?.sells ?? 0;
+  const ratio = sells5m > 0 ? buys5m / sells5m : buys5m;
+  const liq = pair.liquidity?.usd ?? 0;
+  return ratio > 10 && liq < 50_000 && buys5m > 20;
+}
+
+function detectCabal(pair: DexPair): boolean {
+  // Heuristic: coordinated pattern — spiky volume with moderate txns
+  const vol5m = pair.volume?.m5 ?? 0;
+  const vol1h = pair.volume?.h1 ?? 0;
+  const buys1h = pair.txns?.h1?.buys ?? 0;
+  const avgTxSize = buys1h > 0 ? vol1h / buys1h : 0;
+  return avgTxSize > 5000 && vol5m > vol1h * 0.4 && buys1h < 30;
+}
+
+function getAge(createdAt: number): string {
+  if (!createdAt) return '?';
+  const diff = Date.now() - createdAt;
+  const mins = Math.floor(diff / 60_000);
+  const hrs = Math.floor(mins / 60);
+  const days = Math.floor(hrs / 24);
+  if (days > 0) return `${days}d`;
+  if (hrs > 0) return `${hrs}h`;
+  return `${mins}m`;
+}
+
+export async function GET(req: NextRequest) {
+  const { searchParams } = new URL(req.url);
+  const tab = searchParams.get('tab') || 'trending';
+
+  try {
+    let url = '';
+    if (tab === 'new') {
+      url = 'https://api.dexscreener.com/token-profiles/latest/v1';
+    } else if (tab === 'boosted') {
+      url = 'https://api.dexscreener.com/token-boosts/latest/v1';
+    } else {
+      // trending - search top Solana pairs
+      url = 'https://api.dexscreener.com/latest/dex/search?q=sol&chainIds=solana';
+    }
+
+    const res = await fetch(url, {
+      headers: { 'Accept': 'application/json' },
+      next: { revalidate: 30 }
+    });
+
+    if (!res.ok) throw new Error(`DexScreener error: ${res.status}`);
+
+    const data = await res.json();
+    let pairs: DexPair[] = [];
+
+    if (tab === 'trending') {
+      pairs = (data.pairs || []).filter((p: DexPair) => p.chainId === 'solana').slice(0, 50);
+    } else if (tab === 'new') {
+      // token profiles don't have pair data, fetch pairs for those addresses
+      const addresses = (data || [])
+        .filter((t: {chainId: string}) => t.chainId === 'solana')
+        .slice(0, 20)
+        .map((t: {tokenAddress: string}) => t.tokenAddress)
+        .join(',');
+      
+      if (addresses) {
+        const pairRes = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${addresses}`);
+        const pairData = await pairRes.json();
+        pairs = (pairData.pairs || []).filter((p: DexPair) => p.chainId === 'solana').slice(0, 50);
+      }
+    } else if (tab === 'boosted') {
+      const addresses = (data || [])
+        .filter((t: {chainId: string}) => t.chainId === 'solana')
+        .slice(0, 20)
+        .map((t: {tokenAddress: string}) => t.tokenAddress)
+        .join(',');
+      
+      if (addresses) {
+        const pairRes = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${addresses}`);
+        const pairData = await pairRes.json();
+        pairs = (pairData.pairs || []).filter((p: DexPair) => p.chainId === 'solana').slice(0, 50);
+      }
+    }
+
+    const tokens = pairs.map((pair) => ({
+      address: pair.baseToken.address,
+      name: pair.baseToken.name,
+      symbol: pair.baseToken.symbol,
+      price: parseFloat(pair.priceUsd) || 0,
+      mcap: pair.marketCap || pair.fdv || 0,
+      mcapTier: getMcapTier(pair.marketCap || pair.fdv || 0),
+      volume24h: pair.volume?.h24 || 0,
+      volume1h: pair.volume?.h1 || 0,
+      volume5m: pair.volume?.m5 || 0,
+      change5m: pair.priceChange?.m5 || 0,
+      change1h: pair.priceChange?.h1 || 0,
+      change24h: pair.priceChange?.h24 || 0,
+      liquidity: pair.liquidity?.usd || 0,
+      buys5m: pair.txns?.m5?.buys || 0,
+      sells5m: pair.txns?.m5?.sells || 0,
+      buys1h: pair.txns?.h1?.buys || 0,
+      sells1h: pair.txns?.h1?.sells || 0,
+      buys24h: pair.txns?.h24?.buys || 0,
+      sells24h: pair.txns?.h24?.sells || 0,
+      age: getAge(pair.pairCreatedAt),
+      ageMs: pair.pairCreatedAt || 0,
+      dex: pair.dexId,
+      pairAddress: pair.pairAddress,
+      isBundle: detectBundle(pair),
+      isCabal: detectCabal(pair),
+      imageUrl: pair.info?.imageUrl || null,
+      dexUrl: pair.url || `https://dexscreener.com/solana/${pair.pairAddress}`,
+      boosted: (pair.boosts?.active || 0) > 0,
+    }));
+
+    return NextResponse.json({ tokens, updatedAt: Date.now() });
+  } catch (err) {
+    console.error(err);
+    return NextResponse.json({ tokens: [], error: 'Failed to fetch' }, { status: 500 });
+  }
+}

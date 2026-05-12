@@ -1,0 +1,305 @@
+'use client';
+
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { RefreshCw, Search, TrendingUp, Zap, Clock, AlertTriangle, Users, ArrowUpDown, ArrowUp, ArrowDown, ExternalLink, X } from 'lucide-react';
+
+interface Token {
+  address: string; name: string; symbol: string;
+  price: number; mcap: number; mcapTier: string;
+  volume24h: number; volume1h: number; volume5m: number;
+  change5m: number; change1h: number; change24h: number;
+  liquidity: number;
+  buys5m: number; sells5m: number;
+  buys1h: number; sells1h: number;
+  age: string; ageMs: number;
+  dex: string; pairAddress: string;
+  isBundle: boolean; isCabal: boolean;
+  imageUrl: string | null; dexUrl: string;
+  boosted: boolean;
+}
+
+type SortKey = 'mcap' | 'volume24h' | 'volume1h' | 'change5m' | 'change1h' | 'change24h' | 'liquidity' | 'ageMs';
+type Tab = 'trending' | 'new' | 'boosted';
+type McapFilter = 'all' | 'nano' | 'micro' | 'small' | 'mid' | 'large';
+
+const fmt = (n: number): string => {
+  if (!n) return '$0';
+  if (Math.abs(n) >= 1e9) return `$${(n/1e9).toFixed(2)}B`;
+  if (Math.abs(n) >= 1e6) return `$${(n/1e6).toFixed(2)}M`;
+  if (Math.abs(n) >= 1e3) return `$${(n/1e3).toFixed(1)}K`;
+  return `$${n.toFixed(2)}`;
+};
+
+const fmtPrice = (n: number): string => {
+  if (!n) return '$0';
+  if (n >= 1) return `$${n.toFixed(4)}`;
+  if (n >= 0.01) return `$${n.toFixed(5)}`;
+  const s = n.toFixed(12);
+  const m = s.match(/0\.(0+)/);
+  if (m) { const z = m[1].length; return `$0.0(${z})${s.slice(2+z,2+z+4)}`; }
+  return `$${n.toFixed(8)}`;
+};
+
+const TIERS: Record<string, {color: string; bg: string; label: string}> = {
+  nano:    {color:'#3d5a75', bg:'rgba(61,90,117,0.15)',   label:'NANO'},
+  micro:   {color:'#ffcc00', bg:'rgba(255,204,0,0.1)',    label:'MICRO'},
+  small:   {color:'#ff8800', bg:'rgba(255,136,0,0.1)',    label:'SMALL'},
+  mid:     {color:'#00aaff', bg:'rgba(0,170,255,0.1)',    label:'MID'},
+  large:   {color:'#aa55ff', bg:'rgba(170,85,255,0.1)',   label:'LARGE'},
+  unknown: {color:'#3d5a75', bg:'rgba(61,90,117,0.1)',    label:'???'},
+};
+
+function PctCell({v}: {v: number}) {
+  const c = v >= 0 ? '#00ff88' : '#ff3366';
+  return <span style={{color:c, fontWeight:700}}>{v>0?'▲':v<0?'▼':''}{Math.abs(v).toFixed(2)}%</span>;
+}
+
+function TierBadge({tier}: {tier:string}) {
+  const t = TIERS[tier] || TIERS.unknown;
+  return <span style={{color:t.color, background:t.bg, border:`1px solid ${t.color}33`, padding:'1px 6px', borderRadius:'2px', fontSize:'9px', fontWeight:700, letterSpacing:'0.06em'}}>{t.label}</span>;
+}
+
+function BuySellBar({buys, sells}: {buys:number; sells:number}) {
+  const total = buys + sells;
+  if (!total) return <span style={{color:'var(--text-muted)'}}>—</span>;
+  const bp = (buys/total)*100;
+  return (
+    <div style={{display:'flex',flexDirection:'column',gap:'2px',minWidth:'80px'}}>
+      <div style={{display:'flex',gap:'3px',fontSize:'10px'}}>
+        <span style={{color:'#00ff88'}}>{buys}B</span>
+        <span style={{color:'var(--text-muted)'}}>/</span>
+        <span style={{color:'#ff3366'}}>{sells}S</span>
+      </div>
+      <div style={{height:'3px',borderRadius:'2px',overflow:'hidden',background:'var(--bg-secondary)',display:'flex'}}>
+        <div style={{width:`${bp}%`,background:'#00ff88'}}/>
+        <div style={{flex:1,background:'#ff3366'}}/>
+      </div>
+    </div>
+  );
+}
+
+function TokenIcon({token}: {token:Token}) {
+  const [err, setErr] = useState(false);
+  const h = (token.symbol.charCodeAt(0)*37 + (token.symbol.charCodeAt(1)||0)*13) % 360;
+  if (token.imageUrl && !err)
+    return <img src={token.imageUrl} alt={token.symbol} onError={()=>setErr(true)} style={{width:28,height:28,borderRadius:'50%',objectFit:'cover',border:'1px solid var(--border)'}}/>;
+  return <div style={{width:28,height:28,borderRadius:'50%',background:`hsl(${h},60%,20%)`,border:`1px solid hsl(${h},60%,35%)`,display:'flex',alignItems:'center',justifyContent:'center',fontSize:'10px',fontWeight:700,color:`hsl(${h},80%,70%)`,flexShrink:0}}>{token.symbol.slice(0,2).toUpperCase()}</div>;
+}
+
+const th = () => ({padding:'8px 10px',textAlign:'center' as const,color:'var(--text-muted)',fontSize:'10px',fontWeight:700,letterSpacing:'0.08em',whiteSpace:'nowrap' as const,userSelect:'none' as const});
+const td = () => ({padding:'10px',textAlign:'center' as const,verticalAlign:'middle' as const,whiteSpace:'nowrap' as const});
+
+export default function PonyinScreener() {
+  const [tokens, setTokens] = useState<Token[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string|null>(null);
+  const [lastUpdate, setLastUpdate] = useState<Date|null>(null);
+  const [tab, setTab] = useState<Tab>('trending');
+  const [search, setSearch] = useState('');
+  const [sortKey, setSortKey] = useState<SortKey>('volume24h');
+  const [sortDir, setSortDir] = useState<'asc'|'desc'>('desc');
+  const [mcapFilter, setMcapFilter] = useState<McapFilter>('all');
+  const [showBundle, setShowBundle] = useState(false);
+  const [showCabal, setShowCabal] = useState(false);
+  const [hoveredRow, setHoveredRow] = useState<string|null>(null);
+  const timerRef = useRef<NodeJS.Timeout|null>(null);
+
+  const fetchTokens = useCallback(async (t: Tab) => {
+    try {
+      const res = await fetch(`/api/tokens?tab=${t}`);
+      const data = await res.json();
+      if (data.tokens) { setTokens(data.tokens); setLastUpdate(new Date()); setError(null); }
+    } catch { setError('Failed to fetch data'); } finally { setLoading(false); }
+  }, []);
+
+  useEffect(() => { setLoading(true); fetchTokens(tab); }, [tab, fetchTokens]);
+  useEffect(() => {
+    timerRef.current = setInterval(() => fetchTokens(tab), 30000);
+    return () => { if (timerRef.current) clearInterval(timerRef.current); };
+  }, [tab, fetchTokens]);
+
+  const handleSort = (k: SortKey) => {
+    if (sortKey === k) setSortDir(d => d==='asc'?'desc':'asc');
+    else { setSortKey(k); setSortDir('desc'); }
+  };
+
+  const filtered = tokens
+    .filter(t => !search || t.symbol.toLowerCase().includes(search.toLowerCase()) || t.name.toLowerCase().includes(search.toLowerCase()) || t.address.includes(search))
+    .filter(t => mcapFilter === 'all' || t.mcapTier === mcapFilter)
+    .filter(t => !showBundle || t.isBundle)
+    .filter(t => !showCabal || t.isCabal)
+    .sort((a,b) => { const v = (a[sortKey] as number) - (b[sortKey] as number); return sortDir==='asc'?v:-v; });
+
+  const SortIcon = ({col}: {col: SortKey}) => {
+    if (sortKey !== col) return <ArrowUpDown size={10} style={{opacity:0.3}}/>;
+    return sortDir==='desc' ? <ArrowDown size={10} style={{color:'#00aaff'}}/> : <ArrowUp size={10} style={{color:'#00aaff'}}/>;
+  };
+
+  return (
+    <div style={{minHeight:'100vh',background:'var(--bg-primary)',position:'relative',zIndex:1}}>
+      {/* Header */}
+      <header style={{borderBottom:'1px solid var(--border)',background:'rgba(8,11,15,0.97)',backdropFilter:'blur(10px)',position:'sticky',top:0,zIndex:50}}>
+        <div style={{height:'2px',background:'linear-gradient(90deg,#00aaff,#00ff88,#aa55ff,transparent)'}}/>
+        <div style={{maxWidth:'1600px',margin:'0 auto',padding:'0 16px'}}>
+          <div style={{display:'flex',alignItems:'center',gap:'20px',height:'52px',flexWrap:'wrap'}}>
+            {/* Logo */}
+            <div style={{display:'flex',alignItems:'center',gap:'10px',flexShrink:0}}>
+              <div style={{width:32,height:32,background:'linear-gradient(135deg,#00aaff,#00ff88)',borderRadius:'6px',display:'flex',alignItems:'center',justifyContent:'center',fontSize:'16px',fontWeight:800,fontFamily:'Syne,sans-serif',color:'#080b0f'}}>P</div>
+              <div>
+                <div style={{fontSize:'15px',fontWeight:800,fontFamily:'Syne,sans-serif',lineHeight:1}}>PONYIN</div>
+                <div style={{fontSize:'9px',color:'var(--text-muted)',letterSpacing:'0.15em',lineHeight:1}}>SOLANA SCREENER</div>
+              </div>
+            </div>
+            {/* Tabs */}
+            <div style={{display:'flex',gap:'4px'}}>
+              {(['trending','new','boosted'] as Tab[]).map(t => {
+                const icons = {trending:<TrendingUp size={11}/>, new:<Clock size={11}/>, boosted:<Zap size={11}/>};
+                const labels = {trending:'TRENDING', new:'NEW PAIRS', boosted:'BOOSTED'};
+                const active = tab === t;
+                return <button key={t} onClick={()=>setTab(t)} style={{display:'flex',alignItems:'center',gap:'5px',padding:'4px 12px',background:active?'rgba(0,170,255,0.1)':'transparent',border:`1px solid ${active?'#00aaff':'transparent'}`,borderRadius:'3px',color:active?'#00aaff':'var(--text-secondary)',fontSize:'11px',fontFamily:'Space Mono',fontWeight:700,letterSpacing:'0.05em',cursor:'pointer',transition:'all 0.15s'}}>{icons[t]}{labels[t]}</button>;
+              })}
+            </div>
+            <div style={{flex:1}}/>
+            {/* Stats */}
+            <div style={{display:'flex',gap:'16px',alignItems:'center'}}>
+              {[{l:'TOKENS',v:String(filtered.length),c:'#00aaff'},{l:'BUNDLE',v:String(tokens.filter(t=>t.isBundle).length),c:'#ff3366'},{l:'CABAL',v:String(tokens.filter(t=>t.isCabal).length),c:'#ff8800'}].map(s=>(
+                <div key={s.l} style={{textAlign:'center'}}>
+                  <div style={{fontSize:'16px',fontWeight:700,color:s.c,fontFamily:'Syne',lineHeight:1}}>{s.v}</div>
+                  <div style={{fontSize:'9px',color:'var(--text-muted)',letterSpacing:'0.08em'}}>{s.l}</div>
+                </div>
+              ))}
+            </div>
+            <div style={{display:'flex',alignItems:'center',gap:'8px'}}>
+              <div style={{display:'flex',alignItems:'center',gap:'5px',fontSize:'10px',color:'var(--text-muted)'}}>
+                <div className="pulse-dot" style={{width:'6px',height:'6px',borderRadius:'50%',background:'#00ff88',boxShadow:'0 0 6px #00ff88'}}/>LIVE
+              </div>
+              <button onClick={()=>{setLoading(true);fetchTokens(tab);}} style={{background:'var(--bg-card)',border:'1px solid var(--border)',borderRadius:'4px',padding:'5px',cursor:'pointer',color:'var(--text-secondary)',display:'flex',alignItems:'center',transition:'all 0.15s'}}>
+                <RefreshCw size={13} style={loading?{animation:'spin 1s linear infinite'}:{}}/>
+              </button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      {/* Filter Bar */}
+      <div style={{borderBottom:'1px solid var(--border)',background:'var(--bg-secondary)',position:'sticky',top:'54px',zIndex:40}}>
+        <div style={{maxWidth:'1600px',margin:'0 auto',padding:'8px 16px',display:'flex',gap:'10px',alignItems:'center',flexWrap:'wrap'}}>
+          <div style={{position:'relative',minWidth:'220px'}}>
+            <Search size={12} style={{position:'absolute',left:'10px',top:'50%',transform:'translateY(-50%)',color:'var(--text-muted)'}}/>
+            <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Token, symbol, address..." style={{width:'100%',padding:'6px 10px 6px 28px',background:'var(--bg-card)',border:'1px solid var(--border)',borderRadius:'3px',color:'var(--text-primary)',fontSize:'11px',fontFamily:'Space Mono',outline:'none'}}/>
+            {search && <button onClick={()=>setSearch('')} style={{position:'absolute',right:'8px',top:'50%',transform:'translateY(-50%)',background:'none',border:'none',cursor:'pointer',color:'var(--text-muted)',display:'flex'}}><X size={11}/></button>}
+          </div>
+          <div style={{width:'1px',height:'20px',background:'var(--border)'}}/>
+          <div style={{display:'flex',gap:'4px',alignItems:'center'}}>
+            <span style={{fontSize:'10px',color:'var(--text-muted)',letterSpacing:'0.05em',marginRight:'2px'}}>TIER:</span>
+            {(['all','nano','micro','small','mid','large'] as McapFilter[]).map(tier => {
+              const t = TIERS[tier];
+              const active = mcapFilter === tier;
+              return <button key={tier} onClick={()=>setMcapFilter(tier)} style={{padding:'3px 10px',background:active?(tier==='all'?'rgba(0,170,255,0.1)':t?.bg||'rgba(0,170,255,0.1)'):'transparent',border:`1px solid ${active?(tier==='all'?'#00aaff':t?.color||'#00aaff'):'var(--border)'}`,borderRadius:'2px',color:active?(tier==='all'?'#00aaff':t?.color):'var(--text-muted)',fontSize:'10px',fontFamily:'Space Mono',fontWeight:700,letterSpacing:'0.05em',cursor:'pointer',textTransform:'uppercase',transition:'all 0.15s'}}>{tier}</button>;
+            })}
+          </div>
+          <div style={{width:'1px',height:'20px',background:'var(--border)'}}/>
+          <button onClick={()=>setShowBundle(b=>!b)} style={{display:'flex',alignItems:'center',gap:'5px',padding:'3px 10px',background:showBundle?'rgba(255,51,102,0.1)':'transparent',border:`1px solid ${showBundle?'#ff3366':'var(--border)'}`,borderRadius:'2px',cursor:'pointer',transition:'all 0.15s',color:showBundle?'#ff3366':'var(--text-muted)',fontSize:'10px',fontFamily:'Space Mono',fontWeight:700,letterSpacing:'0.05em'}}>
+            <AlertTriangle size={11}/> BUNDLE
+          </button>
+          <button onClick={()=>setShowCabal(b=>!b)} style={{display:'flex',alignItems:'center',gap:'5px',padding:'3px 10px',background:showCabal?'rgba(255,136,0,0.1)':'transparent',border:`1px solid ${showCabal?'#ff8800':'var(--border)'}`,borderRadius:'2px',cursor:'pointer',transition:'all 0.15s',color:showCabal?'#ff8800':'var(--text-muted)',fontSize:'10px',fontFamily:'Space Mono',fontWeight:700,letterSpacing:'0.05em'}}>
+            <Users size={11}/> CABAL
+          </button>
+          <div style={{flex:1}}/>
+          {lastUpdate && <span style={{fontSize:'10px',color:'var(--text-muted)'}}>Updated: {lastUpdate.toLocaleTimeString()}</span>}
+        </div>
+      </div>
+
+      {/* Table */}
+      <div style={{maxWidth:'1600px',margin:'0 auto',padding:'0 16px 40px'}}>
+        {error && <div style={{padding:'20px',color:'#ff3366',textAlign:'center',fontSize:'13px',marginTop:'20px'}}>⚠ {error}</div>}
+        <div style={{overflowX:'auto'}}>
+          <table style={{width:'100%',borderCollapse:'collapse',fontSize:'12px'}}>
+            <thead>
+              <tr style={{borderBottom:'1px solid var(--border)',position:'sticky',top:'104px',background:'var(--bg-primary)',zIndex:30}}>
+                <th style={th()}>#</th>
+                <th style={{...th(),textAlign:'left',minWidth:'180px'}}>TOKEN</th>
+                <th style={th()}>TIER</th>
+                {([['mcap','MCAP'],['change5m','5M %'],['change1h','1H %'],['change24h','24H %'],['volume1h','VOL 1H'],['volume24h','VOL 24H'],['liquidity','LIQ'],['ageMs','AGE']] as [SortKey, string][]).map(([k,l]) => (
+                  <th key={k} style={{...th(),cursor:'pointer'}} onClick={()=>handleSort(k)}>
+                    <span style={{display:'flex',alignItems:'center',gap:'4px',justifyContent:'center'}}>{l} <SortIcon col={k}/></span>
+                  </th>
+                ))}
+                <th style={th()}>TXNS 5M</th>
+                <th style={th()}>TXNS 1H</th>
+                <th style={th()}>FLAGS</th>
+                <th style={th()}>DEX</th>
+                <th style={th()}></th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading ? (
+                Array.from({length:15}).map((_,i) => (
+                  <tr key={i} style={{borderBottom:'1px solid var(--border)'}}>
+                    {Array.from({length:16}).map((_,j) => (
+                      <td key={j} style={{padding:'12px 10px'}}><div className="skeleton" style={{height:'14px',width:`${50+Math.random()*40}%`}}/></td>
+                    ))}
+                  </tr>
+                ))
+              ) : filtered.length === 0 ? (
+                <tr><td colSpan={16} style={{padding:'40px',textAlign:'center',color:'var(--text-muted)',fontSize:'13px'}}>No tokens found. Try adjusting filters.</td></tr>
+              ) : filtered.map((token, idx) => (
+                <tr key={token.pairAddress||token.address} onMouseEnter={()=>setHoveredRow(token.address)} onMouseLeave={()=>setHoveredRow(null)}
+                  style={{borderBottom:'1px solid var(--border)',background:hoveredRow===token.address?'var(--bg-hover)':'transparent',transition:'background 0.12s'}}>
+                  <td style={{...td(),color:'var(--text-muted)',width:'36px'}}>{idx+1}</td>
+                  <td style={{...td(),paddingLeft:'8px',textAlign:'left'}}>
+                    <div style={{display:'flex',alignItems:'center',gap:'8px'}}>
+                      <TokenIcon token={token}/>
+                      <div>
+                        <div style={{fontWeight:700,fontSize:'13px',fontFamily:'Syne,sans-serif'}}>{token.symbol}</div>
+                        <div style={{fontSize:'10px',color:'var(--text-muted)',maxWidth:'130px',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{token.name}</div>
+                        <div style={{fontSize:'9px',color:'var(--text-muted)'}}>{fmtPrice(token.price)}</div>
+                      </div>
+                    </div>
+                  </td>
+                  <td style={td()}><TierBadge tier={token.mcapTier}/></td>
+                  <td style={{...td(),fontWeight:600}}>{fmt(token.mcap)}</td>
+                  <td style={td()}><PctCell v={token.change5m}/></td>
+                  <td style={td()}><PctCell v={token.change1h}/></td>
+                  <td style={td()}><PctCell v={token.change24h}/></td>
+                  <td style={{...td(),color:'var(--text-secondary)'}}>{fmt(token.volume1h)}</td>
+                  <td style={{...td(),color:'var(--text-secondary)'}}>{fmt(token.volume24h)}</td>
+                  <td style={{...td(),color:'#00aaff'}}>{fmt(token.liquidity)}</td>
+                  <td style={td()}><BuySellBar buys={token.buys5m} sells={token.sells5m}/></td>
+                  <td style={td()}><BuySellBar buys={token.buys1h} sells={token.sells1h}/></td>
+                  <td style={{...td(),minWidth:'90px'}}>
+                    <div style={{display:'flex',gap:'3px',flexWrap:'wrap',justifyContent:'center'}}>
+                      {token.isBundle && <span style={{background:'rgba(255,51,102,0.12)',border:'1px solid rgba(255,51,102,0.3)',color:'#ff3366',padding:'1px 5px',borderRadius:'2px',fontSize:'9px',fontWeight:700}}>⚠ BUNDLE</span>}
+                      {token.isCabal && <span style={{background:'rgba(255,136,0,0.12)',border:'1px solid rgba(255,136,0,0.3)',color:'#ff8800',padding:'1px 5px',borderRadius:'2px',fontSize:'9px',fontWeight:700}}>👥 CABAL</span>}
+                      {token.boosted && <span style={{background:'rgba(170,85,255,0.12)',border:'1px solid rgba(170,85,255,0.3)',color:'#aa55ff',padding:'1px 5px',borderRadius:'2px',fontSize:'9px',fontWeight:700}}>⚡ BOOST</span>}
+                      {!token.isBundle && !token.isCabal && !token.boosted && <span style={{background:'rgba(0,255,136,0.06)',border:'1px solid rgba(0,255,136,0.15)',color:'rgba(0,255,136,0.5)',padding:'1px 5px',borderRadius:'2px',fontSize:'9px',fontWeight:700}}>✓ CLEAN</span>}
+                    </div>
+                  </td>
+                  <td style={{...td(),color:'var(--text-muted)',fontSize:'10px',textTransform:'uppercase'}}>{(token.dex||'—').replace('raydium','RAY').replace('orca','ORCA').replace('meteora','MET')}</td>
+                  <td style={td()}>
+                    <a href={token.dexUrl} target="_blank" rel="noopener noreferrer" style={{color:'var(--text-muted)',display:'flex',alignItems:'center',justifyContent:'center',padding:'4px',borderRadius:'3px',textDecoration:'none'}}
+                      onMouseEnter={e=>(e.currentTarget.style.color='#00aaff')} onMouseLeave={e=>(e.currentTarget.style.color='var(--text-muted)')}>
+                      <ExternalLink size={12}/>
+                    </a>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <div style={{marginTop:'24px',padding:'16px',border:'1px solid var(--border)',borderRadius:'4px',background:'var(--bg-card)'}}>
+          <div style={{display:'flex',gap:'24px',flexWrap:'wrap',fontSize:'10px',color:'var(--text-muted)'}}>
+            {[['#ff3366','⚠ BUNDLE','High buy/sell ratio + low liquidity = possible bundled launch'],['#ff8800','👥 CABAL','Coordinated large-wallet buys with low transaction count'],['#aa55ff','⚡ BOOST','Token has active DexScreener boost (paid promotion)'],['rgba(0,255,136,0.5)','✓ CLEAN','No suspicious signals detected']].map(([c,l,d]) => (
+              <div key={l} style={{display:'flex',alignItems:'flex-start',gap:'6px'}}><span style={{color:c,fontWeight:700}}>{l}</span><span>— {d}</span></div>
+            ))}
+          </div>
+          <div style={{marginTop:'10px',fontSize:'10px',color:'var(--text-muted)',fontStyle:'italic'}}>
+            ⚠ Data dari DexScreener API. Bundle & Cabal detection bersifat heuristik. Selalu lakukan riset mandiri (DYOR) sebelum trading.
+          </div>
+        </div>
+      </div>
+      <style>{`@keyframes spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}`}</style>
+    </div>
+  );
+}
